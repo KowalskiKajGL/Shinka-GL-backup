@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import math
+import ast
 from pathlib import Path
 
 
@@ -28,18 +29,31 @@ def _load_program(program_path: str):
 
 def _sample_points() -> list[float]:
     points = []
-    for index in range(161):
-        base = -math.pi + (2.0 * math.pi * index / 160.0)
-        wobble = 0.007 * math.sin(index * 1.61803398875)
+    num_points = 1000
+    for index in range(num_points + 1):
+        base = -math.pi + (2.0 * math.pi * index / num_points)
+        wobble = 0.001 * math.sin(index * 1.61803398875)
         points.append(max(-math.pi, min(math.pi, base + wobble)))
     return points
 
 
 def _source_violation(source: str) -> str | None:
-    lowered = source.lower()
-    for blocked in BLOCKED_SOURCE_SNIPPETS:
-        if blocked in lowered:
-            return f"blocked direct sine implementation: {blocked}"
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return f"invalid syntax: {exc}"
+    
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "sin" for alias in node.names):
+            return "direct sine import is forbidden"
+
+    if isinstance(node, ast.Call):
+        fun = node.func
+        if isinstance(fun, ast.Name) and  fun.id == "sin":
+            return "direct sine call is forbidden"
+        if isinstance(fun, ast.Attribute) and fun.attr == "sin":
+            return "direct sine call is forbidden"
+    
     return None
 
 
@@ -48,8 +62,13 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
     violation = _source_violation(source)
     if violation:
         return _failure_metrics(violation), False, violation
+    
+    try:
+        module = _load_program(program_path)
+    except Exception as exc:  # noqa: BLE001
+        error = f"program import failed: {exc}"
+        return _failure_metrics(error), False, error
 
-    module = _load_program(program_path)
     approximate = getattr(module, "approximate", None)
     if not callable(approximate):
         return (
@@ -88,6 +107,13 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
             "private": {
                 "num_points": len(abs_errors),
             },
+            "text_feedback": (
+                f"Valid aproximation RMSE={rmse:.6e}, "
+                f"maximum absolute error={max_error:.6e}, "
+                f"mean absolute error={mae:.6e}, ",
+                "Reduce the errors to improve your score, especially near the inteval boundaries at -pi and pi. "
+                "Avoid using the built-in sine function or any direct imports of it.",
+            )
         },
         True,
         "",
@@ -104,6 +130,7 @@ def _failure_metrics(error: str) -> dict:
             "max_abs_error": 1e9,
         },
         "private": {"error": error},
+        "text_feedback": error,
     }
 
 

@@ -1787,7 +1787,7 @@ class ProgramDatabase:
             """
             if correct_only:
                 base_query += " AND correct = 1"
-            base_query += " ORDER BY combined_score DESC LIMIT ?"
+            base_query += " ORDER BY combined_score DESC, complexity ASC, timestamp DESC LIMIT ?"
 
             self.cursor.execute(base_query, (n,))
             all_rows = self.cursor.fetchall()

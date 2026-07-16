@@ -381,7 +381,7 @@ class DatabaseDisplay:
         highlight_table.add_column("Gen", style="cyan bold", justify="center", width=6)
         highlight_table.add_column("✓/✗", style="red bold", justify="center", width=4)
         highlight_table.add_column(
-            "Score", style="green bold", justify="right", width=8
+            "Score", style="green bold", justify="right", width=10
         )
         highlight_table.add_column(
             "Complexity", style="yellow", justify="right", width=10
@@ -405,7 +405,7 @@ class DatabaseDisplay:
             "complexity, embedding, metadata, correct, island_idx, "
             "children_count "
             "FROM programs WHERE combined_score IS NOT NULL AND correct = 1 "
-            "ORDER BY combined_score DESC LIMIT 10"
+            "ORDER BY combined_score DESC, complexity ASC, timestamp DESC LIMIT 10"
         )
         self.cursor.execute(query)
         top_program_rows = self.cursor.fetchall()
@@ -442,7 +442,7 @@ class DatabaseDisplay:
             # Format values
             combined_score_val = prog.combined_score
             combined_score_str = (
-                f"{combined_score_val:.3f}" if combined_score_val is not None else "N/A"
+                f"{combined_score_val:.4f}" if combined_score_val is not None else "N/A"
             )
 
             # Correctness indicator

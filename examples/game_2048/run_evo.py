@@ -64,8 +64,8 @@ evo_config = EvolutionConfig(
     language="python",
     llm_models=[
         # "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        #"gemini-2.5-flash",
+        #"us.anthropic.claude-sonnet-4-20250514-v1:0",
         "o4-mini",
         # "gpt-5",
         "gpt-5-mini",
