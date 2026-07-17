@@ -46,6 +46,13 @@ class EvolutionConfig:
     novelty_llm_kwargs: dict = field(default_factory=lambda: {})
     use_text_feedback: bool = False
     max_api_costs: Optional[float] = None
+    # Optional hypothesis-driven proposal policy. It deliberately describes
+    # how to search, not which domain-specific methods to try.
+    creative_exploration: bool = False
+    exploration_start_probability: float = 0.65
+    exploration_min_probability: float = 0.20
+    exploration_omit_inspirations: bool = True
+    token_efficiency_metric: str = "accuracy_digits"
     # Subscription (headless/claude) usage gating: pause new proposals when the
     # 5-hour window utilization reaches the threshold (fraction 0-1; values >1
     # are read as percent). None disables. Weekly-limit exhaustion stops new
@@ -75,3 +82,16 @@ class EvolutionConfig:
     prompt_epsilon: float = 0.1
     prompt_evo_top_k_programs: int = 3
     prompt_percentile_recompute_interval: int = 20
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("exploration_start_probability", self.exploration_start_probability),
+            ("exploration_min_probability", self.exploration_min_probability),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}")
+        if self.exploration_min_probability > self.exploration_start_probability:
+            raise ValueError(
+                "exploration_min_probability cannot exceed "
+                "exploration_start_probability"
+            )

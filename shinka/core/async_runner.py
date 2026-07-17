@@ -11,6 +11,7 @@ import time
 import uuid
 import os
 import math
+import random
 import psutil
 import threading
 from datetime import datetime
@@ -513,7 +514,13 @@ class ShinkaEvolveRunner:
         # Performance tracking
         self.total_proposals_generated = 0
         self.total_api_cost = 0.0
+        self.total_llm_tokens = 0
         self.start_time = None
+
+        self.proposal_mode_stats: Dict[str, Dict[str, float]] = {
+            "explore": {"attempts": 0.0, "total_efficiency": 0.0},
+            "refine": {"attempts": 0.0, "total_efficiency": 0.0},
+        }
 
         # In-flight cost estimation for accurate budget enforcement
         self.completed_proposal_costs: List[
@@ -573,6 +580,108 @@ class ShinkaEvolveRunner:
         # Meta task logging state (to reduce verbosity)
         self._last_meta_log_state: dict | None = None
         self._last_meta_log_info_time: float | None = None
+
+    @staticmethod
+    def _response_token_count(response: Any) -> int:
+        if response is None:
+            return 0
+        # Provider completion/output usage normally already includes hidden
+        # reasoning tokens. Keep thinking_tokens as diagnostics, but do not add
+        # it again and inflate the budget.
+        return sum(
+            max(0, int(getattr(response, field_name, 0) or 0))
+            for field_name in ("input_tokens", "output_tokens")
+        )
+
+    def _select_proposal_mode(self, generation: int) -> Optional[str]:
+        """Choose between independent exploration and evidence-based refinement.
+
+        A non-zero exploration reserve prevents premature convergence. Once both
+        modes have evidence, their observed accuracy gain per 1k tokens nudges
+        (but cannot dominate) the scheduled probability.
+        """
+        if not getattr(self.evo_config, "creative_exploration", False):
+            return None
+
+        target = max(1, int(self.evo_config.num_generations or 1) - 1)
+        progress = min(1.0, max(0.0, (generation - 1) / target))
+        start = getattr(self.evo_config, "exploration_start_probability", 0.65)
+        minimum = getattr(self.evo_config, "exploration_min_probability", 0.20)
+        probability = start + (minimum - start) * progress
+
+        stats = getattr(self, "proposal_mode_stats", None)
+        if stats is None:
+            stats = {
+                "explore": {"attempts": 0.0, "total_efficiency": 0.0},
+                "refine": {"attempts": 0.0, "total_efficiency": 0.0},
+            }
+            self.proposal_mode_stats = stats
+        explore = stats["explore"]
+        refine = stats["refine"]
+        if explore["attempts"] > 0 and refine["attempts"] > 0:
+            explore_mean = explore["total_efficiency"] / explore["attempts"]
+            refine_mean = refine["total_efficiency"] / refine["attempts"]
+            scale = max(abs(explore_mean), abs(refine_mean), 1e-9)
+            evidence_nudge = 0.10 * math.tanh(
+                (explore_mean - refine_mean) / scale
+            )
+            probability += evidence_nudge
+
+        probability = min(start, max(minimum, probability))
+        mode = "explore" if random.random() < probability else "refine"
+        logger.info(
+            "Proposal policy: mode=%s, exploration_probability=%.3f",
+            mode,
+            probability,
+        )
+        return mode
+
+    async def _update_proposal_mode_efficiency_async(
+        self, program: Program
+    ) -> bool:
+        """Learn which research mode buys the most measured gain per token."""
+        metadata = program.metadata or {}
+        mode = metadata.get("proposal_mode")
+        stats_by_mode = getattr(self, "proposal_mode_stats", {})
+        if mode not in stats_by_mode:
+            return False
+
+        token_count = int(metadata.get("llm_tokens", 0) or 0)
+        if token_count <= 0:
+            return False
+
+        metric_name = getattr(
+            self.evo_config, "token_efficiency_metric", "accuracy_digits"
+        )
+        gain: Optional[float] = None
+        efficiency = 0.0
+        if program.correct and program.parent_id:
+            parent = await self.async_db.get_async(program.parent_id)
+            if parent is not None and parent.correct:
+                child_value = (program.public_metrics or {}).get(metric_name)
+                parent_value = (parent.public_metrics or {}).get(metric_name)
+                if isinstance(child_value, (int, float)) and isinstance(
+                    parent_value, (int, float)
+                ):
+                    gain = float(child_value) - float(parent_value)
+                    efficiency = gain / max(token_count / 1000.0, 1e-9)
+
+        stats = stats_by_mode[mode]
+        stats["attempts"] += 1.0
+        stats["total_efficiency"] += efficiency
+
+        program.metadata = metadata
+        metadata["token_efficiency_metric"] = metric_name
+        metadata["accuracy_gain"] = gain
+        metadata["accuracy_gain_per_1k_tokens"] = efficiency
+        logger.info(
+            "Proposal efficiency: mode=%s, gain=%.6f, tokens=%d, gain/1k=%.6f",
+            mode,
+            gain or 0.0,
+            token_count,
+            efficiency,
+        )
+        return True
 
     def _save_bandit_state(self) -> None:
         """Save the LLM selection bandit state to disk."""
@@ -810,6 +919,41 @@ class ShinkaEvolveRunner:
                 logger.warning(f"Failed to get prompt evolution costs: {e}")
 
         return total_costs
+
+    async def _get_total_llm_tokens(self) -> int:
+        """Restore proposal token usage from persisted program metadata."""
+
+        def _compute_tokens_thread_safe() -> int:
+            import sqlite3
+
+            conn = sqlite3.connect(
+                self.db.config.db_path, check_same_thread=False, timeout=60.0
+            )
+            try:
+                rows = conn.execute(
+                    "SELECT metadata FROM programs WHERE metadata IS NOT NULL"
+                ).fetchall()
+                total = 0
+                for (metadata_str,) in rows:
+                    if not metadata_str:
+                        continue
+                    try:
+                        metadata = json.loads(metadata_str)
+                    except json.JSONDecodeError:
+                        continue
+                    stored_total = metadata.get("llm_tokens")
+                    if isinstance(stored_total, (int, float)):
+                        total += max(0, int(stored_total))
+                        continue
+                    result = metadata.get("llm_result") or {}
+                    total += max(0, int(result.get("input_tokens", 0) or 0))
+                    total += max(0, int(result.get("output_tokens", 0) or 0))
+                return total
+            finally:
+                conn.close()
+
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _compute_tokens_thread_safe)
 
     def _update_avg_proposal_cost(self, proposal_cost: float) -> None:
         """Update the running average cost per proposal.
@@ -1179,6 +1323,8 @@ class ShinkaEvolveRunner:
             existing_costs = await self._get_total_api_costs()
             self.total_api_cost = existing_costs
             logger.info(f"Loaded existing API costs: ${existing_costs:.4f}")
+            self.total_llm_tokens = await self._get_total_llm_tokens()
+            logger.info(f"Loaded existing LLM tokens: {self.total_llm_tokens}")
 
             logger.info("=" * 80)
             self._load_bandit_state()
@@ -2752,6 +2898,7 @@ class ShinkaEvolveRunner:
     ) -> Optional[AsyncRunningJob]:
         """Generate an evolved proposal through the full pipeline."""
         api_costs = 0.0
+        proposal_tokens = 0
         embed_cost = 0.0
 
         # Initialize novelty tracking variables (same as sync runner)
@@ -2767,6 +2914,7 @@ class ShinkaEvolveRunner:
         code_diff: Optional[str] = None
         meta_patch_data: Dict[str, Any] = {}
         code_embedding: Optional[List[float]] = None
+        proposal_mode = self._select_proposal_mode(generation)
 
         # Select LLM once per program generation (before all loops)
         model_sample_probs = None
@@ -2832,6 +2980,7 @@ class ShinkaEvolveRunner:
                             resample_attempt=resample + 1,
                             model_sample_probs=model_sample_probs,
                             model_posterior=model_posterior,
+                            proposal_mode=proposal_mode,
                         )
 
                     if not patch_result:
@@ -2841,6 +2990,7 @@ class ShinkaEvolveRunner:
 
                     code_diff, meta_patch_data, success = patch_result
                     api_costs += meta_patch_data.get("api_costs", 0.0)
+                    proposal_tokens += int(meta_patch_data.get("llm_tokens", 0) or 0)
 
                     if not success:
                         last_failure_stage = "proposal"
@@ -2853,6 +3003,9 @@ class ShinkaEvolveRunner:
 
                     # We have a successful patch, break from resample loop
                     meta_patch_data["api_costs"] = api_costs
+                    meta_patch_data["llm_tokens"] = proposal_tokens
+                    if proposal_mode is not None:
+                        meta_patch_data["proposal_mode"] = proposal_mode
                     break
                 except Exception as e:
                     logger.warning(
@@ -2950,6 +3103,11 @@ class ShinkaEvolveRunner:
                 break
 
         # Add meta-recommendations/summary/scratchpad to meta_patch_data (same as sync runner)
+        meta_patch_data["api_costs"] = api_costs
+        meta_patch_data["llm_tokens"] = proposal_tokens
+        if proposal_mode is not None:
+            meta_patch_data["proposal_mode"] = proposal_mode
+
         if meta_recs is not None:
             meta_patch_data["meta_recommendations"] = meta_recs
             meta_patch_data["meta_summary"] = meta_summary
@@ -3007,6 +3165,9 @@ class ShinkaEvolveRunner:
                 meta_patch_data["api_costs"] = api_costs
                 proposal_total_cost = api_costs + embed_cost + novelty_total_cost
                 self.total_api_cost += proposal_total_cost
+                self.total_llm_tokens = (
+                    getattr(self, "total_llm_tokens", 0) + proposal_tokens
+                )
 
                 # Update average proposal cost for in-flight estimation
                 self._update_avg_proposal_cost(proposal_total_cost)
@@ -3365,6 +3526,15 @@ class ShinkaEvolveRunner:
             novelty_cost
         )
         self.total_api_cost += terminal_failure_cost
+        self.total_llm_tokens = getattr(self, "total_llm_tokens", 0) + int(
+            (meta_patch_data or {}).get("llm_tokens", 0) or 0
+        )
+        failed_mode = (meta_patch_data or {}).get("proposal_mode")
+        failed_tokens = int((meta_patch_data or {}).get("llm_tokens", 0) or 0)
+        stats_by_mode = getattr(self, "proposal_mode_stats", {})
+        if failed_mode in stats_by_mode and failed_tokens > 0:
+            # A proposal that never reached evaluation bought no accuracy.
+            stats_by_mode[failed_mode]["attempts"] += 1.0
         if terminal_failure_cost > 0.0:
             self._update_avg_proposal_cost(terminal_failure_cost)
         failure_class = self._classify_failed_proposal(
@@ -3413,6 +3583,8 @@ class ShinkaEvolveRunner:
                 "system_prompt_id": (meta_patch_data or {}).get("system_prompt_id"),
                 "model_name": (meta_patch_data or {}).get("model_name"),
                 "api_costs": api_costs,
+                "llm_tokens": (meta_patch_data or {}).get("llm_tokens", 0),
+                "proposal_mode": (meta_patch_data or {}).get("proposal_mode"),
                 "embed_cost": embed_cost,
                 "novelty_cost": novelty_cost,
                 "novelty_attempt": (meta_patch_data or {}).get("novelty_attempt"),
@@ -3666,6 +3838,7 @@ class ShinkaEvolveRunner:
         resample_attempt: int = 1,
         model_sample_probs: Optional[List[float]] = None,
         model_posterior: Optional[List[float]] = None,
+        proposal_mode: Optional[str] = None,
     ) -> Optional[Tuple[Optional[str], Dict[str, Any], bool]]:
         """Run async patch generation."""
         # Initialize prompt-related variables outside try block for exception handling
@@ -3686,6 +3859,13 @@ class ShinkaEvolveRunner:
                 archive_inspirations=archive_programs,
                 top_k_inspirations=top_k_programs,
                 meta_recommendations=meta_recs,
+                proposal_mode=proposal_mode,
+                omit_inspirations=(
+                    proposal_mode == "explore"
+                    and getattr(
+                        self.evo_config, "exploration_omit_inspirations", True
+                    )
+                ),
             )
 
             # Restore original task_sys_msg
@@ -3700,6 +3880,7 @@ class ShinkaEvolveRunner:
                     logger.info(f"Using evolved prompt: {current_prompt_id[:8]}...")
 
             total_costs = 0.0
+            total_tokens = 0
             msg_history = []
 
             # Use provided model_sample_probs (selected once before all loops)
@@ -3719,6 +3900,7 @@ class ShinkaEvolveRunner:
                     model_sample_probs=model_sample_probs,
                     model_posterior=model_posterior,
                 )
+                total_tokens += self._response_token_count(response)
 
                 if not response or not response.content:
                     error_str = "LLM response content was None."
@@ -3814,6 +3996,8 @@ class ShinkaEvolveRunner:
 
                     meta_patch_data = {
                         "api_costs": total_costs,
+                        "llm_tokens": total_tokens,
+                        "proposal_mode": proposal_mode,
                         "patch_type": patch_type,
                         "patch_name": patch_name,
                         "patch_description": patch_description,
@@ -3866,6 +4050,8 @@ class ShinkaEvolveRunner:
             # All attempts failed
             meta_patch_data = {
                 "api_costs": total_costs,
+                "llm_tokens": total_tokens,
+                "proposal_mode": proposal_mode,
                 "patch_type": patch_type,
                 "patch_name": patch_name if "patch_name" in locals() else None,
                 "patch_description": patch_description
@@ -4512,6 +4698,17 @@ class ShinkaEvolveRunner:
                 except Exception as e:
                     logger.warning(f"Meta summarizer error for {job.job_id}: {e}")
                     # Don't fail the whole job for meta summarizer issues
+
+            if getattr(self.evo_config, "creative_exploration", False):
+                try:
+                    if await self._update_proposal_mode_efficiency_async(program):
+                        metadata_persist_needed = True
+                except Exception as e:
+                    logger.warning(
+                        "Proposal efficiency update error for %s: %s",
+                        job.job_id,
+                        e,
+                    )
 
             # Update LLM selection
             if self.llm_selection is not None and "model_name" in (
@@ -5635,6 +5832,20 @@ class ShinkaEvolveRunner:
         )
         logger.info(f"Total proposals generated: {self.total_proposals_generated}")
         logger.info(f"Total API cost: ${self.total_api_cost:.4f}")
+        logger.info(f"Total LLM tokens: {getattr(self, 'total_llm_tokens', 0)}")
+
+        if getattr(self.evo_config, "creative_exploration", False):
+            for mode, stats in getattr(self, "proposal_mode_stats", {}).items():
+                attempts = int(stats["attempts"])
+                mean_efficiency = (
+                    stats["total_efficiency"] / attempts if attempts else 0.0
+                )
+                logger.info(
+                    "Proposal mode %s: attempts=%d, mean accuracy gain/1k tokens=%.6f",
+                    mode,
+                    attempts,
+                    mean_efficiency,
+                )
 
         # Log cost budget usage if max_api_costs was set
         if self.evo_config.max_api_costs is not None:

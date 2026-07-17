@@ -25,6 +25,33 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+EXPLORATION_INSTRUCTIONS = """
+
+# Hypothesis-driven exploration
+Act as an independent researcher, not as a local code optimizer. Before editing,
+infer the mechanism used by the current program and formulate one falsifiable
+hypothesis for a materially different mechanism. Derive candidates from the
+problem constraints yourself; do not merely increase constants, precision,
+iteration counts, approximation order, or rearrange the same computation.
+
+Implement exactly one coherent hypothesis and use <NAME> and <DESCRIPTION> to
+state what is genuinely different and why the evaluator can disprove it. The
+description must identify the underlying computational principle without
+claiming novelty merely from renamed variables or algebraic restatement.
+"""
+
+
+REFINEMENT_INSTRUCTIONS = """
+
+# Evidence-driven refinement
+Act as a careful researcher refining a tested hypothesis. Preserve the current
+program's strongest computational principle, use the measured errors and
+feedback to locate a concrete weakness, and make the smallest change that can
+test the proposed explanation. Do not replace the mechanism unless the evidence
+shows that local refinement has stalled.
+"""
+
+
 class PromptSampler:
     def __init__(
         self,
@@ -80,11 +107,24 @@ class PromptSampler:
         archive_inspirations: List[Program],
         top_k_inspirations: List[Program],
         meta_recommendations: Optional[str] = None,
+        proposal_mode: Optional[str] = None,
+        omit_inspirations: bool = False,
     ) -> Tuple[str, str, str]:
         if self.task_sys_msg is None:
             sys_msg = BASE_SYSTEM_MSG
         else:
             sys_msg = self.task_sys_msg
+
+        if proposal_mode == "explore":
+            sys_msg += EXPLORATION_INSTRUCTIONS
+        elif proposal_mode == "refine":
+            sys_msg += REFINEMENT_INSTRUCTIONS
+        elif proposal_mode is not None:
+            raise ValueError(f"Invalid proposal mode: {proposal_mode}")
+
+        if omit_inspirations:
+            archive_inspirations = []
+            top_k_inspirations = []
 
         # Sample coding type
         # Filter out crossover if no inspirations

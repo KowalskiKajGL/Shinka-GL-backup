@@ -94,7 +94,8 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
     mae = sum(abs_errors) / len(abs_errors)
     rmse = math.sqrt(sum(error * error for error in abs_errors) / len(abs_errors))
     max_error = max(abs_errors)
-    score = 1.0 / (1.0 + 4.0 * rmse + max_error)
+    weighted_error = 4.0 * rmse + max_error
+    score = -math.log10(max(weighted_error, 1e-18))
     return (
         {
             "combined_score": score,
