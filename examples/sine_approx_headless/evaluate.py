@@ -48,11 +48,14 @@ def _source_violation(source: str) -> str | None:
             return "direct sine import is forbidden"
 
     if isinstance(node, ast.Call):
-        fun = node.func
-        if isinstance(fun, ast.Name) and  fun.id == "sin":
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "sin" for alias in node.names):
             return "direct sine call is forbidden"
-        if isinstance(fun, ast.Attribute) and fun.attr == "sin":
-            return "direct sine call is forbidden"
+        if isinstance(node, ast.Call):
+            fun = node.func
+            if isinstance(fun, ast.Name) and fun.id == "sin":
+                return "direct sine call is forbidden"
+            if isinstance(fun, ast.Attribute) and fun.attr == "sin":
+                return "direct sine call is forbidden"
     
     return None
 
@@ -112,7 +115,8 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
                 f"Valid aproximation RMSE={rmse:.6e}, "
                 f"maximum absolute error={max_error:.6e}, "
                 f"mean absolute error={mae:.6e}, ",
-                "Reduce the errors to improve your score, especially near the inteval boundaries at -pi and pi. "
+                "Reduce errors to improve the score, especially near the "
+                "inteval boundaries at -pi and pi. "
                 "Avoid using the built-in sine function or any direct imports of it.",
             )
         },

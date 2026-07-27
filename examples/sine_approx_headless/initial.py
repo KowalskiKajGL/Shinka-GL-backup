@@ -3,14 +3,17 @@ def approximate(x: float) -> float:
     """
     Approximate the sine function for a given input x in the range [-pi, pi].
 
-    Use only arithmetic operations, constants, polynomials, rational functions, finite compositions of elementary formulas, or mathematically derived transformations. 
+    Use arithmetic operations, constants, polynominals, finite compositions of elementary
+    formulas, or mathematically derived transformations.
     Do not use built-in trigonometric functions or direct imports.
 
     Begin by identifying and reasoning about mathematical properties of sine.
     Derive the implementation from the selected property rather than modifying existing coefficients.
 
-    Consider multiple mathematically distinct formulations before choosing one. 
-    Prefer exploring less conventional derivations when they offer competitive accuracy or simplicity instead of relying solely on standard polynomial approximations.
+    This starter intentionally contains no proposed approximation family. Compare multiple
+    mathematically distinct formulations before choosing one; do not treat a direct polynominal 
+    series as the default answer. Named helper functions inside the mutable block are encouraged 
+    when the algorithm has distinct steps.
     """
 
     return x

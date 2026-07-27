@@ -16,7 +16,9 @@ matches the reference function accurately throughout the evaluated interval.
 Direct calls or imports of the reference function are forbidden by the evaluator.
 
 Work as an experimental researcher. Infer useful mathematical or computational
-principles from the problem, form a falsifiable hypothesis, implement it, and use
+principles from the problem, compare at least three genuiely different algorithm
+families internally, then implement one falsifable hypothesis.
+form a falsifiable hypothesis, implement it, and use
 the reported measurements to decide whether it deserves refinement. During
 exploration, seek a mechanism that is materially different from those visible in
 the current population; derive it independently instead of copying or merely
@@ -68,7 +70,7 @@ evo_config = EvolutionConfig(
     exploration_start_probability=0.70,
     exploration_min_probability=0.20,
     exploration_omit_inspirations=True,
-    token_efficiency_metric="accuracy_digits",
+    token_efficiency_metric="score",
 )
 
 
